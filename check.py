@@ -5,7 +5,7 @@ BOT_TOKEN = os.environ["BOT_TOKEN"]
 CHAT_ID = os.environ["CHAT_ID"]
 SYMBOL = "BTCUSDT"
 INTERVAL = "5m"
-STREAK = 5
+STREAK = 4
 URL = "https://data-api.binance.vision/api/v3/klines"
 
 
