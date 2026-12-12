@@ -1,0 +1,19 @@
+name: BTC backtest 2024-2025
+on:
+  workflow_dispatch:
+jobs:
+  backtest:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install requests
+      - run: python backtest.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: btc-5m-2024-2025
+          path: |
+            btc_5m_2024.csv
+            btc_5m_2025.csv
