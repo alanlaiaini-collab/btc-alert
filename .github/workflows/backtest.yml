@@ -29,7 +29,7 @@ jobs:
               node.name for node in ast.walk(tree)
               if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
           }
-          required = {"fetch_year", "simulate_strategy", "drawdown_and_recovery", "main"}
+          required = {"fetch_year", "simulate_strategy", "drawdown_and_recovery", "drawdown_and_recovery_from_stages", "main"}
           missing = required - functions
 
           print(f"backtest.py: {len(source.splitlines())} lines, {len(source.encode('utf-8'))} bytes")
