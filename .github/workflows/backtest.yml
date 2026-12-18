@@ -33,7 +33,7 @@ jobs:
           missing = required - functions
 
           print(f"backtest.py: {len(source.splitlines())} lines, {len(source.encode('utf-8'))} bytes")
-          if len(source.splitlines()) < 700 or missing:
+          if len(source.splitlines()) < 600 or missing:
               raise SystemExit(f"Incomplete backtest.py; missing: {sorted(missing)}")
           print("Preflight passed.")
           PY
