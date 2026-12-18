@@ -357,6 +357,41 @@ def drawdown_and_recovery(results):
     return max_drawdown, longest_recovery_days, current_drawdown_days
 
 
+def drawdown_and_recovery_from_stages(stage_bets):
+    """Calculate drawdown on each settled stage, not only ladder net results."""
+    cumulative = 0.0
+    peak = 0.0
+    peak_time = None
+    max_drawdown = 0.0
+    longest_recovery_days = 0.0
+    current_drawdown_days = 0.0
+    in_drawdown = False
+    last_time = None
+
+    for bet in stage_bets:
+        cumulative += float(bet["net_pnl_usdt"])
+        timestamp = datetime.fromisoformat(
+            bet["bet_time_utc"].replace("Z", "+00:00")
+        ).timestamp() * 1000
+        last_time = timestamp
+
+        if cumulative >= peak:
+            if in_drawdown and peak_time is not None:
+                recovered_days = (timestamp - peak_time) / 86400000
+                longest_recovery_days = max(longest_recovery_days, recovered_days)
+            peak = cumulative
+            peak_time = timestamp
+            in_drawdown = False
+        else:
+            in_drawdown = True
+            max_drawdown = max(max_drawdown, peak - cumulative)
+
+    if in_drawdown and peak_time is not None and last_time is not None:
+        current_drawdown_days = (last_time - peak_time) / 86400000
+
+    return max_drawdown, longest_recovery_days, current_drawdown_days
+
+
 def write_csv(filename, rows, fieldnames):
     with open(filename, "w", newline="", encoding="utf-8") as handle:
         writer = csv.DictWriter(handle, fieldnames=fieldnames)
@@ -474,6 +509,10 @@ def main():
         cancelled_end = sum(1 for r in results if r["status"] == "cancelled_at_dataset_end")
         net = sum(float(r["net_pnl_usdt"]) for r in results)
         max_dd, longest_recovery, current_dd = drawdown_and_recovery(results)
+        stage_max_dd, stage_longest_recovery, stage_current_dd = drawdown_and_recovery_from_stages(bets)
+        minimum_stage_cash = min(
+            [STARTING_BANKROLL] + [float(b["cash_after_stage_usdt"]) for b in bets]
+        )
         no_win_rate = no_wins / len(completed) * 100 if completed else 0.0
         ending_cash = simulation["ending_cash"]
         signals_per_day = simulation["accepted_signals"] / total_days if total_days else 0.0
@@ -510,10 +549,14 @@ def main():
             "flat_refunds": sum(1 for b in bets if b["outcome"] == "flat_refund"),
             "stages_skipped_insufficient_balance": simulation["skipped_stages"],
             "total_net_pnl_usdt": round(net, 4),
-            "max_drawdown_usdt": round(max_dd, 4),
-            "longest_recovery_days": round(longest_recovery, 2),
-            "current_open_drawdown_days": round(current_dd, 2),
+            "max_drawdown_ladder_level_usdt": round(max_dd, 4),
+            "max_drawdown_stage_level_usdt": round(stage_max_dd, 4),
+            "longest_recovery_ladder_level_days": round(longest_recovery, 2),
+            "longest_recovery_stage_level_days": round(stage_longest_recovery, 2),
+            "current_open_drawdown_ladder_level_days": round(current_dd, 2),
+            "current_open_drawdown_stage_level_days": round(stage_current_dd, 2),
             "starting_bankroll_usdt": STARTING_BANKROLL,
+            "minimum_stage_balance_usdt": round(minimum_stage_cash, 4),
             "ending_bankroll_usdt": round(ending_cash, 4),
             "minimum_realized_bankroll_usdt": round(
                 min([STARTING_BANKROLL] + [float(r["cash_after_ladder_usdt"]) for r in results]), 4
