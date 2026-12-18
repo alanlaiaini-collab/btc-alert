@@ -3,26 +3,54 @@ name: BTC historical strategy comparison 2020-2023
 on:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   backtest:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
 
+      - name: Verify complete backtest script
+        run: |
+          python - <<'PY'
+          import ast
+          from pathlib import Path
+
+          path = Path("backtest.py")
+          source = path.read_text(encoding="utf-8")
+          tree = ast.parse(source, filename=str(path))
+          functions = {
+              node.name for node in ast.walk(tree)
+              if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+          }
+          required = {"fetch_year", "simulate_strategy", "main"}
+          missing = required - functions
+
+          print(f"backtest.py: {len(source.splitlines())} lines, {len(source.encode('utf-8'))} bytes")
+          if len(source.splitlines()) < 600 or missing:
+              raise SystemExit(
+                  f"Backtest file is incomplete. Missing functions: {sorted(missing)}"
+              )
+          print("Preflight passed: full backtest script detected.")
+          PY
+          python -m py_compile backtest.py
+
       - name: Install dependencies
-        run: pip install requests
+        run: python -m pip install requests
 
       - name: Run historical comparison
         run: python backtest.py
 
       - name: Upload historical data and results
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: btc-5m-strategy-comparison-2020-2023
           if-no-files-found: warn
