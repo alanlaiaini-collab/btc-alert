@@ -17,28 +17,25 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Verify complete backtest script
+      - name: Verify backtest script
         run: |
           python - <<'PY'
           import ast
           from pathlib import Path
 
-          path = Path("backtest.py")
-          source = path.read_text(encoding="utf-8")
-          tree = ast.parse(source, filename=str(path))
+          source = Path("backtest.py").read_text(encoding="utf-8")
+          tree = ast.parse(source, filename="backtest.py")
           functions = {
               node.name for node in ast.walk(tree)
               if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
           }
-          required = {"fetch_year", "simulate_strategy", "main"}
+          required = {"fetch_year", "simulate_strategy", "drawdown_and_recovery", "main"}
           missing = required - functions
 
           print(f"backtest.py: {len(source.splitlines())} lines, {len(source.encode('utf-8'))} bytes")
-          if len(source.splitlines()) < 600 or missing:
-              raise SystemExit(
-                  f"Backtest file is incomplete. Missing functions: {sorted(missing)}"
-              )
-          print("Preflight passed: full backtest script detected.")
+          if len(source.splitlines()) < 700 or missing:
+              raise SystemExit(f"Incomplete backtest.py; missing: {sorted(missing)}")
+          print("Preflight passed.")
           PY
           python -m py_compile backtest.py
 
@@ -60,9 +57,11 @@ jobs:
             btc_5m_2022.csv
             btc_5m_2023.csv
             data_quality_2020_2023.csv
+            gap_details_2020_2023.csv
             strategy_summary_2020_2023.csv
+            strategy_annual_results_2020_2023.csv
+            strategy_monthly_results_2020_2023.csv
+            strategy_stage_summary_2020_2023.csv
             strategy_trade_log_2020_2023.csv
             strategy_stage_log_2020_2023.csv
-            strategy_annual_and_stage_results_2020_2023.csv
-            strategy_monthly_results_2020_2023.csv
             backtest_report_2020_2023.md
