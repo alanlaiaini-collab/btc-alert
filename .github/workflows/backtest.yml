@@ -1,19 +1,40 @@
-name: BTC backtest 2024-2025
+name: BTC historical strategy comparison 2020-2023
+
 on:
   workflow_dispatch:
+
 jobs:
   backtest:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: pip install requests
-      - run: python backtest.py
-      - uses: actions/upload-artifact@v4
+
+      - name: Install dependencies
+        run: pip install requests
+
+      - name: Run historical comparison
+        run: python backtest.py
+
+      - name: Upload historical data and results
+        if: always()
+        uses: actions/upload-artifact@v4
         with:
-          name: btc-5m-2024-2025
+          name: btc-5m-strategy-comparison-2020-2023
+          if-no-files-found: warn
           path: |
-            btc_5m_2024.csv
-            btc_5m_2025.csv
+            btc_5m_2020.csv
+            btc_5m_2021.csv
+            btc_5m_2022.csv
+            btc_5m_2023.csv
+            data_quality_2020_2023.csv
+            strategy_summary_2020_2023.csv
+            strategy_trade_log_2020_2023.csv
+            strategy_stage_log_2020_2023.csv
+            strategy_annual_and_stage_results_2020_2023.csv
+            strategy_monthly_results_2020_2023.csv
+            backtest_report_2020_2023.md
