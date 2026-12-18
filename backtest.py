@@ -491,7 +491,7 @@ def main():
         "",
         "## Strategy results",
         "",
-        "| Strategy | Signals/day | Confirmed signals | Confirmation failures | Completed ladders | Wins | No-win | Gap-cancelled | Skipped stages | Net PnL | Max DD | Longest recovery | Ending bankroll |",
+        "| Strategy | Signals/day | Confirmed signals | Confirmation failures | Completed ladders | Wins | No-win | Gap-cancelled | Skipped stages | Net PnL | Max DD ladder/stage | Longest recovery ladder/stage | Ending bankroll |",
         "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
 
@@ -569,7 +569,8 @@ def main():
             f"| {strategy['name']} | {signals_per_day:.2f} | {simulation['accepted_signals']:,} | "
             f"{simulation['confirmation_failures']:,} | {len(completed):,} | {wins:,} | {no_wins:,} | "
             f"{cancelled_gap:,} | {simulation['skipped_stages']:,} | {net:,.2f} | "
-            f"{max_dd:,.2f} | {longest_recovery:.1f} days | {ending_cash:,.2f} |"
+            f"{max_dd:,.2f} / {stage_max_dd:,.2f} | "
+            f"{longest_recovery:.1f} / {stage_longest_recovery:.1f} days | {ending_cash:,.2f} |"
         )
 
         for stage, stake in enumerate(strategy["stakes"], start=1):
