@@ -116,20 +116,11 @@ def candle_directions(rows):
 
 def simulate_strategy(rows, strategy):
     """
-    Direction convention:
-      +1 = bullish candle; -1 = bearish candle; 0 = flat candle.
-
-    A signal is formed by `trigger` consecutive non-flat candles of one colour.
-    The position is the opposite direction.
-    Each stage is placed on the next available 5m candle.
-    A same-direction candle loses the stage; an opposite candle wins it;
-    a flat candle refunds that stage and advances to the next stage.
-
-    V8 requires one additional same-colour confirmation candle and therefore
-    starts its first bet on candle 7. After a completed ladder, the final
-    ladder candle seeds the next streak, matching the agreed replay convention.
+    Gap-aware historical replay. Gaps reset the streak and cancel unfinished
+    ladders. Settled stage P&L before a gap is retained.
     """
     directions = candle_directions(rows)
+    timestamps = [int(c[0]) for c in rows]
     n = len(rows)
     trigger = strategy["trigger"]
     confirmations = strategy["confirmations"]
@@ -140,18 +131,31 @@ def simulate_strategy(rows, strategy):
     index = 0
     streak_direction = None
     streak_length = 0
-    open_ladder = None
-    underfunded_ladders = 0
-    incomplete_ladders = 0
+    cash = float(STARTING_BANKROLL)
+
     signal_candidates = 0
     accepted_signals = 0
     confirmation_failures = 0
+    gap_events = 0
+    missing_intervals = 0
+    cancelled_ladders_at_gap = 0
+    cancelled_ladders_at_end = 0
+    signals_blocked_before_entry_by_gap = 0
+    skipped_stages = 0
 
-    cash = STARTING_BANKROLL
+    def stamp(i):
+        return datetime.fromtimestamp(timestamps[i] / 1000, tz=timezone.utc).isoformat()
 
     while index < n:
-        direction = directions[index]
+        # Count each gap exactly once, when processing the first post-gap candle.
+        if index > 0 and timestamps[index] != timestamps[index - 1] + STEP_MS:
+            delta = timestamps[index] - timestamps[index - 1]
+            gap_events += 1
+            missing_intervals += max(0, delta // STEP_MS - 1)
+            streak_direction = None
+            streak_length = 0
 
+        direction = directions[index]
         if direction == 0:
             streak_direction = None
             streak_length = 0
@@ -169,25 +173,21 @@ def simulate_strategy(rows, strategy):
         signal_direction = streak_direction
         signal_candidates += 1
 
-        # Additional confirmation candles must continue in the signal direction.
         confirmation_ok = True
         for offset in range(1, confirmations + 1):
             confirmation_index = signal_index + offset
             if confirmation_index >= n:
                 confirmation_ok = False
-                open_ladder = {
-                    "strategy": strategy["name"],
-                    "signal_time": rows[signal_index][0],
-                    "status": "incomplete_confirmation",
-                }
-                incomplete_ladders += 1
+                cancelled_ladders_at_end += 1
                 index = n
+                break
+            if timestamps[confirmation_index] != timestamps[confirmation_index - 1] + STEP_MS:
+                confirmation_ok = False
+                index = confirmation_index
                 break
             if directions[confirmation_index] != signal_direction:
                 confirmation_ok = False
                 confirmation_failures += 1
-                # Process the failed confirmation candle as the start of a new
-                # streak on the next loop iteration.
                 index = confirmation_index
                 break
 
@@ -199,35 +199,40 @@ def simulate_strategy(rows, strategy):
         accepted_signals += 1
         entry_index = signal_index + confirmations + 1
         if entry_index >= n:
-            open_ladder = {
-                "strategy": strategy["name"],
-                "signal_time": rows[signal_index][0],
-                "status": "incomplete_no_entry_candle",
-            }
-            incomplete_ladders += 1
+            cancelled_ladders_at_end += 1
             break
 
-        ladder_start_cash = cash
+        # A gap before entry blocks this signal; the next loop resets the streak.
+        if timestamps[entry_index] != timestamps[entry_index - 1] + STEP_MS:
+            signals_blocked_before_entry_by_gap += 1
+            index = entry_index
+            continue
+
         ladder_net = 0.0
-        winning_stage = None
         stage_outcomes = []
+        winning_stage = None
         last_used_index = entry_index - 1
-        underfunded = False
-        incomplete = False
+        cancel_reason = None
 
         for stage_number, stake in enumerate(stakes, start=1):
             candle_index = entry_index + stage_number - 1
-
             if candle_index >= n:
-                incomplete = True
+                cancel_reason = "dataset_end"
+                cancelled_ladders_at_end += 1
                 break
+            if timestamps[candle_index] != timestamps[candle_index - 1] + STEP_MS:
+                cancel_reason = "gap"
+                cancelled_ladders_at_gap += 1
+                break
+
+            last_used_index = candle_index
+            candle_direction = directions[candle_index]
 
             if cash < stake:
-                underfunded = True
-                break
-
-            candle_direction = directions[candle_index]
-            if candle_direction == -signal_direction:
+                outcome = "skipped_insufficient_balance"
+                stage_net = 0.0
+                skipped_stages += 1
+            elif candle_direction == -signal_direction:
                 outcome = "win"
                 stage_net = stake * (1.0 / ENTRY_PRICE - 1.0)
                 winning_stage = stage_number
@@ -240,20 +245,15 @@ def simulate_strategy(rows, strategy):
 
             cash += stage_net
             ladder_net += stage_net
-            last_used_index = candle_index
-
             stage_outcomes.append(outcome)
             stage_bets.append({
                 "strategy": strategy["name"],
-                "signal_time_utc": datetime.fromtimestamp(
-                    rows[signal_index][0] / 1000, tz=timezone.utc
-                ).isoformat(),
+                "signal_time_utc": stamp(signal_index),
                 "stage": stage_number,
                 "stake_usdt": stake,
-                "bet_time_utc": datetime.fromtimestamp(
-                    rows[candle_index][0] / 1000, tz=timezone.utc
-                ).isoformat(),
-                "bet_direction": "UP" if signal_direction == -1 else "DOWN",
+                "bet_time_utc": stamp(candle_index),
+                "signal_direction": "UP" if signal_direction == 1 else "DOWN",
+                "bet_direction": "DOWN" if signal_direction == 1 else "UP",
                 "candle_result": (
                     "UP" if candle_direction == 1
                     else "DOWN" if candle_direction == -1
@@ -261,76 +261,66 @@ def simulate_strategy(rows, strategy):
                 ),
                 "outcome": outcome,
                 "net_pnl_usdt": round(stage_net, 8),
+                "cash_after_stage_usdt": round(cash, 8),
             })
 
             if outcome == "win":
                 break
 
-        if underfunded:
-            underfunded_ladders += 1
-            open_ladder = {
+        if cancel_reason == "gap":
+            status = "cancelled_by_gap"
+        elif cancel_reason == "dataset_end":
+            status = "cancelled_at_dataset_end"
+        else:
+            status = "win" if winning_stage is not None else "no_win"
+
+        # Keep all realized partial-stage P&L in the event log and final bankroll.
+        if stage_outcomes:
+            results.append({
                 "strategy": strategy["name"],
-                "signal_time": rows[signal_index][0],
-                "status": "insufficient_bankroll",
-            }
-            break
+                "signal_time_ms": timestamps[signal_index],
+                "signal_time_utc": stamp(signal_index),
+                "entry_time_utc": stamp(entry_index),
+                "completion_time_ms": timestamps[last_used_index],
+                "completion_time_utc": stamp(last_used_index),
+                "signal_direction": "UP" if signal_direction == 1 else "DOWN",
+                "winning_stage": winning_stage or "",
+                "status": status,
+                "stages_placed": sum(1 for x in stage_outcomes if x != "skipped_insufficient_balance"),
+                "stages_skipped": stage_outcomes.count("skipped_insufficient_balance"),
+                "flat_refunds": stage_outcomes.count("flat_refund"),
+                "losses": stage_outcomes.count("loss"),
+                "net_pnl_usdt": round(ladder_net, 8),
+                "cash_after_ladder_usdt": round(cash, 8),
+                "stage_outcomes": ";".join(stage_outcomes),
+            })
 
-        if incomplete:
-            incomplete_ladders += 1
-            open_ladder = {
-                "strategy": strategy["name"],
-                "signal_time": rows[signal_index][0],
-                "status": "incomplete_ladder_at_dataset_end",
-            }
-            # Do not include an unfinished ladder in realized PnL results.
-            cash -= ladder_net
-            break
-
-        status = "win" if winning_stage is not None else "no_win"
-        completion_time = rows[last_used_index][0]
-        results.append({
-            "strategy": strategy["name"],
-            "signal_time_ms": int(rows[signal_index][0]),
-            "signal_time_utc": datetime.fromtimestamp(
-                rows[signal_index][0] / 1000, tz=timezone.utc
-            ).isoformat(),
-            "entry_time_utc": datetime.fromtimestamp(
-                rows[entry_index][0] / 1000, tz=timezone.utc
-            ).isoformat(),
-            "completion_time_ms": int(completion_time),
-            "completion_time_utc": datetime.fromtimestamp(
-                completion_time / 1000, tz=timezone.utc
-            ).isoformat(),
-            "signal_direction": "UP" if signal_direction == 1 else "DOWN",
-            "winning_stage": winning_stage or "",
-            "status": status,
-            "stages_placed": len(stage_outcomes),
-            "flat_refunds": stage_outcomes.count("flat_refund"),
-            "losses": stage_outcomes.count("loss"),
-            "net_pnl_usdt": round(ladder_net, 8),
-            "cash_after_ladder_usdt": round(cash, 8),
-            "stage_outcomes": ";".join(stage_outcomes),
-        })
-
-        # The final candle used by the ladder seeds the next streak.
-        final_direction = directions[last_used_index]
-        if final_direction == 0:
+        if cancel_reason == "gap":
+            index = last_used_index + 1
             streak_direction = None
             streak_length = 0
-        else:
-            streak_direction = final_direction
-            streak_length = 1
+            continue
+        if cancel_reason == "dataset_end":
+            break
+
+        # The last used ladder candle seeds the next streak.
+        final_direction = directions[last_used_index]
+        streak_direction = final_direction if final_direction != 0 else None
+        streak_length = 1 if final_direction != 0 else 0
         index = last_used_index + 1
 
     return {
         "results": results,
         "stage_bets": stage_bets,
-        "open_ladder": open_ladder,
-        "underfunded_ladders": underfunded_ladders,
-        "incomplete_ladders": incomplete_ladders,
         "signal_candidates": signal_candidates,
         "accepted_signals": accepted_signals,
         "confirmation_failures": confirmation_failures,
+        "gap_events": gap_events,
+        "missing_intervals": missing_intervals,
+        "cancelled_ladders_at_gap": cancelled_ladders_at_gap,
+        "cancelled_ladders_at_end": cancelled_ladders_at_end,
+        "signals_blocked_before_entry_by_gap": signals_blocked_before_entry_by_gap,
+        "skipped_stages": skipped_stages,
         "ending_cash": cash,
     }
 
@@ -393,69 +383,81 @@ def main():
 
     duplicate_count = len(timestamps) - len(set(timestamps))
     if duplicate_count:
-        raise RuntimeError(f"Data validation failed: {duplicate_count} duplicate candles.")
+        raise RuntimeError(f"Data validation failed: {duplicate_count} duplicate candle timestamps.")
 
     gaps = []
     for previous, current in zip(timestamps, timestamps[1:]):
-        if current - previous != STEP_MS:
-            gaps.append((previous, current))
+        delta = current - previous
+        if delta > STEP_MS:
+            gaps.append({
+                "previous_open_time_ms": previous,
+                "next_open_time_ms": current,
+                "missing_5m_intervals": delta // STEP_MS - 1,
+            })
+        elif delta < STEP_MS:
+            raise RuntimeError(
+                f"Data validation failed: non-increasing or overlapping timestamps at {previous} and {current}."
+            )
 
-    if gaps:
-        preview = gaps[:10]
-        raise RuntimeError(
-            f"Data validation failed: found {len(gaps)} missing-candle gaps. "
-            f"First gaps (previous_ms, next_ms): {preview}. "
-            "No strategy results were generated to avoid misleading comparisons."
-        )
-
-    expected_per_year = 365 * 24 * 12
     year_quality = []
     for year in YEARS:
-        count = len(yearly_rows[year])
+        year_rows = yearly_rows[year]
+        year_times = [int(row[0]) for row in year_rows]
         expected = (366 if year % 4 == 0 else 365) * 24 * 12
+        year_gaps = [(a, b) for a, b in zip(year_times, year_times[1:]) if b - a > STEP_MS]
+        missing = sum((b - a) // STEP_MS - 1 for a, b in year_gaps)
         year_quality.append({
             "year": year,
-            "candles": count,
+            "candles": len(year_rows),
             "expected_5m_candles": expected,
-            "difference": count - expected,
-            "first_open_utc": datetime.fromtimestamp(
-                int(yearly_rows[year][0][0]) / 1000, tz=timezone.utc
-            ).isoformat(),
-            "last_open_utc": datetime.fromtimestamp(
-                int(yearly_rows[year][-1][0]) / 1000, tz=timezone.utc
-            ).isoformat(),
+            "missing_5m_intervals": missing,
+            "gap_events": len(year_gaps),
             "duplicates": 0,
-            "gaps_in_combined_dataset": 0,
+            "first_open_utc": datetime.fromtimestamp(year_times[0] / 1000, tz=timezone.utc).isoformat(),
+            "last_open_utc": datetime.fromtimestamp(year_times[-1] / 1000, tz=timezone.utc).isoformat(),
         })
 
-    write_csv(
-        "data_quality_2020_2023.csv",
-        year_quality,
-        list(year_quality[0].keys()),
-    )
+    gap_rows = []
+    for gap in gaps:
+        gap_rows.append({
+            **gap,
+            "previous_open_utc": datetime.fromtimestamp(gap["previous_open_time_ms"] / 1000, tz=timezone.utc).isoformat(),
+            "next_open_utc": datetime.fromtimestamp(gap["next_open_time_ms"] / 1000, tz=timezone.utc).isoformat(),
+        })
+
+    write_csv("data_quality_2020_2023.csv", year_quality, list(year_quality[0].keys()))
+    if gap_rows:
+        write_csv("gap_details_2020_2023.csv", gap_rows, list(gap_rows[0].keys()))
 
     all_trade_results = []
     all_stage_bets = []
     summary_rows = []
     annual_rows = []
     monthly_rows = []
+    stage_summary_rows = []
+
+    total_days = (timestamps[-1] - timestamps[0] + STEP_MS) / 86400000
+    total_missing_intervals = sum(g["missing_5m_intervals"] for g in gaps)
     report_lines = [
         "# BTCUSDT 5-minute strategy comparison: 2020-2023",
         "",
         f"- Candles: {len(all_rows):,}",
-        f"- Period: {datetime.fromtimestamp(timestamps[0]/1000, tz=timezone.utc).date()} "
-        f"to {datetime.fromtimestamp(timestamps[-1]/1000, tz=timezone.utc).date()}",
-        f"- Entry price assumption: ${ENTRY_PRICE:.2f}",
-        f"- Starting bankroll per strategy: ${STARTING_BANKROLL:,.2f}",
+        f"- Period: {datetime.fromtimestamp(timestamps[0]/1000, tz=timezone.utc).date()} to {datetime.fromtimestamp(timestamps[-1]/1000, tz=timezone.utc).date()}",
+        f"- Missing 5-minute intervals: {total_missing_intervals}",
+        f"- Data gap events: {len(gaps)}",
+        f"- Entry price assumption: {ENTRY_PRICE:.2f} USDT",
+        f"- Starting bankroll per strategy: {STARTING_BANKROLL:.2f} USDT",
         "- Flat candle: stake refunded; ladder advances to the next stage.",
         "- Same-direction candle: stage loses its stake.",
-        "- Opposite-direction candle: stage wins and returns $1 per $0.53 contract.",
+        "- Opposite-direction candle: stage wins and returns 1 USDT per 0.53 USDT contract.",
+        "- Insufficient stage balance: that stage is skipped; later stages are checked independently.",
+        "- A gap resets the streak and cancels an unfinished ladder; prior settled stage P&L is retained.",
         "- No fees, slippage, live quote variation, or order rejections are modeled.",
         "",
         "## Strategy results",
         "",
-        "| Strategy | Accepted signals | Signals/day | Completed ladders | Wins | No-win ladders | Net PnL | Max drawdown | Longest recovery | Ending bankroll |",
-        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+        "| Strategy | Signals/day | Confirmed signals | Confirmation failures | Completed ladders | Wins | No-win | Gap-cancelled | Skipped stages | Net PnL | Max DD | Longest recovery | Ending bankroll |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
 
     for strategy in STRATEGIES:
@@ -465,36 +467,27 @@ def main():
         all_trade_results.extend(results)
         all_stage_bets.extend(bets)
 
-        wins = sum(1 for r in results if r["status"] == "win")
-        no_wins = sum(1 for r in results if r["status"] == "no_win")
-        count = len(results)
+        completed = [r for r in results if r["status"] in ("win", "no_win")]
+        wins = sum(1 for r in completed if r["status"] == "win")
+        no_wins = sum(1 for r in completed if r["status"] == "no_win")
+        cancelled_gap = sum(1 for r in results if r["status"] == "cancelled_by_gap")
+        cancelled_end = sum(1 for r in results if r["status"] == "cancelled_at_dataset_end")
         net = sum(float(r["net_pnl_usdt"]) for r in results)
         max_dd, longest_recovery, current_dd = drawdown_and_recovery(results)
-        no_win_rate = (no_wins / count * 100) if count else 0.0
-        ending_cash = STARTING_BANKROLL + net
-        dataset_days = len(all_rows) / 288
-        signals_per_day = (
-            simulation["accepted_signals"] / dataset_days
-            if dataset_days else 0.0
-        )
+        no_win_rate = no_wins / len(completed) * 100 if completed else 0.0
+        ending_cash = simulation["ending_cash"]
+        signals_per_day = simulation["accepted_signals"] / total_days if total_days else 0.0
         confirmation_failure_rate = (
-            simulation["confirmation_failures"] /
-            simulation["signal_candidates"] * 100
+            simulation["confirmation_failures"] / simulation["signal_candidates"] * 100
             if simulation["signal_candidates"] else 0.0
         )
 
-        stage_counts = Counter(
-            int(bet["stage"]) for bet in bets
-        )
-        stage_wins = Counter(
-            int(bet["stage"]) for bet in bets if bet["outcome"] == "win"
-        )
-        stage_losses = Counter(
-            int(bet["stage"]) for bet in bets if bet["outcome"] == "loss"
-        )
-        stage_flats = Counter(
-            int(bet["stage"]) for bet in bets if bet["outcome"] == "flat_refund"
-        )
+        placed_bets = [b for b in bets if b["outcome"] != "skipped_insufficient_balance"]
+        stage_counts = Counter(int(b["stage"]) for b in placed_bets)
+        stage_wins = Counter(int(b["stage"]) for b in placed_bets if b["outcome"] == "win")
+        stage_losses = Counter(int(b["stage"]) for b in placed_bets if b["outcome"] == "loss")
+        stage_flats = Counter(int(b["stage"]) for b in placed_bets if b["outcome"] == "flat_refund")
+        stage_skips = Counter(int(b["stage"]) for b in bets if b["outcome"] == "skipped_insufficient_balance")
 
         summary_rows.append({
             "strategy": strategy["name"],
@@ -506,170 +499,120 @@ def main():
             "confirmation_failures": simulation["confirmation_failures"],
             "confirmation_failure_rate_pct": round(confirmation_failure_rate, 4),
             "signals_per_day": round(signals_per_day, 4),
-            "completed_ladders": count,
+            "completed_ladders": len(completed),
             "winning_ladders": wins,
             "no_win_ladders": no_wins,
             "no_win_rate_pct": round(no_win_rate, 4),
-            "stage_bets_placed": len(bets),
+            "ladders_cancelled_at_gap": cancelled_gap,
+            "ladders_cancelled_at_dataset_end": cancelled_end,
+            "signals_blocked_before_entry_by_gap": simulation["signals_blocked_before_entry_by_gap"],
+            "stage_bets_logged": len(bets),
             "flat_refunds": sum(1 for b in bets if b["outcome"] == "flat_refund"),
+            "stages_skipped_insufficient_balance": simulation["skipped_stages"],
             "total_net_pnl_usdt": round(net, 4),
             "max_drawdown_usdt": round(max_dd, 4),
-            "longest_completed_recovery_days": round(longest_recovery, 2),
+            "longest_recovery_days": round(longest_recovery, 2),
             "current_open_drawdown_days": round(current_dd, 2),
             "starting_bankroll_usdt": STARTING_BANKROLL,
             "ending_bankroll_usdt": round(ending_cash, 4),
             "minimum_realized_bankroll_usdt": round(
-                min([STARTING_BANKROLL] + [
-                    float(r["cash_after_ladder_usdt"]) for r in results
-                ]), 4
+                min([STARTING_BANKROLL] + [float(r["cash_after_ladder_usdt"]) for r in results]), 4
             ),
-            "incomplete_ladders": simulation["incomplete_ladders"],
-            "underfunded_ladders": simulation["underfunded_ladders"],
+            "gap_events_encountered": simulation["gap_events"],
+            "missing_5m_intervals_encountered": simulation["missing_intervals"],
         })
 
         report_lines.append(
-            f"| {strategy['name']} | {simulation['accepted_signals']:,} | "
-            f"{signals_per_day:.2f} | {count:,} | {wins:,} | {no_wins:,} | "
-            f"${net:,.2f} | ${max_dd:,.2f} | "
-            f"{longest_recovery:.1f} days | ${ending_cash:,.2f} |"
+            f"| {strategy['name']} | {signals_per_day:.2f} | {simulation['accepted_signals']:,} | "
+            f"{simulation['confirmation_failures']:,} | {len(completed):,} | {wins:,} | {no_wins:,} | "
+            f"{cancelled_gap:,} | {simulation['skipped_stages']:,} | {net:,.2f} | "
+            f"{max_dd:,.2f} | {longest_recovery:.1f} days | {ending_cash:,.2f} |"
         )
 
-        # Stage-level outcomes.
-        for stage in range(1, len(strategy["stakes"]) + 1):
+        for stage, stake in enumerate(strategy["stakes"], start=1):
             placed = stage_counts.get(stage, 0)
             won = stage_wins.get(stage, 0)
-            stage_summary = {
+            stage_summary_rows.append({
                 "strategy": strategy["name"],
                 "stage": stage,
-                "stake_usdt": strategy["stakes"][stage - 1],
+                "stake_usdt": stake,
                 "bets_placed": placed,
                 "wins": won,
                 "losses": stage_losses.get(stage, 0),
                 "flat_refunds": stage_flats.get(stage, 0),
-                "win_rate_of_bets_placed_pct": round(
-                    won / placed * 100, 4
-                ) if placed else 0.0,
-            }
-            # Store stage metrics in the annual output file separately below.
-            annual_rows.append({
-                "row_type": "stage_summary",
-                **stage_summary,
-                "year": "",
-                "completed_ladders": "",
-                "winning_ladders": "",
-                "no_win_ladders": "",
-                "net_pnl_usdt": "",
-                "max_drawdown_usdt": "",
+                "skipped_insufficient_balance": stage_skips.get(stage, 0),
+                "win_rate_of_bets_placed_pct": round(won / placed * 100, 4) if placed else 0.0,
             })
 
-        # Annual and monthly PnL are attributed to ladder completion date.
-        annual = defaultdict(float)
-        monthly = defaultdict(float)
+        annual_pnl = defaultdict(float)
+        monthly_pnl = defaultdict(float)
         for result in results:
-            completion = datetime.fromtimestamp(
-                int(result["completion_time_ms"]) / 1000, tz=timezone.utc
-            )
-            annual[completion.year] += float(result["net_pnl_usdt"])
-            monthly[completion.strftime("%Y-%m")] += float(result["net_pnl_usdt"])
+            completion = datetime.fromtimestamp(int(result["completion_time_ms"]) / 1000, tz=timezone.utc)
+            annual_pnl[completion.year] += float(result["net_pnl_usdt"])
+            monthly_pnl[completion.strftime("%Y-%m")] += float(result["net_pnl_usdt"])
 
         for year in YEARS:
             year_results = [
                 r for r in results
-                if datetime.fromtimestamp(
-                    int(r["completion_time_ms"]) / 1000, tz=timezone.utc
-                ).year == year
+                if datetime.fromtimestamp(int(r["completion_time_ms"]) / 1000, tz=timezone.utc).year == year
             ]
             annual_rows.append({
-                "row_type": "annual",
                 "strategy": strategy["name"],
-                "stage": "",
-                "stake_usdt": "",
-                "bets_placed": "",
-                "wins": "",
-                "losses": "",
-                "flat_refunds": "",
-                "win_rate_of_bets_placed_pct": "",
                 "year": year,
-                "completed_ladders": len(year_results),
+                "ladders_with_realized_results": len(year_results),
                 "winning_ladders": sum(1 for r in year_results if r["status"] == "win"),
                 "no_win_ladders": sum(1 for r in year_results if r["status"] == "no_win"),
-                "net_pnl_usdt": round(annual[year], 4),
-                "max_drawdown_usdt": "",
+                "cancelled_by_gap": sum(1 for r in year_results if r["status"] == "cancelled_by_gap"),
+                "cancelled_at_dataset_end": sum(1 for r in year_results if r["status"] == "cancelled_at_dataset_end"),
+                "net_pnl_usdt": round(annual_pnl[year], 4),
             })
 
-        for month, pnl in sorted(monthly.items()):
+        for month, pnl in sorted(monthly_pnl.items()):
             monthly_rows.append({
                 "strategy": strategy["name"],
                 "month_utc": month,
                 "net_pnl_usdt": round(pnl, 4),
-                "completed_ladders": sum(
+                "ladders_with_realized_results": sum(
                     1 for r in results
-                    if datetime.fromtimestamp(
-                        int(r["completion_time_ms"]) / 1000, tz=timezone.utc
-                    ).strftime("%Y-%m") == month
+                    if datetime.fromtimestamp(int(r["completion_time_ms"]) / 1000, tz=timezone.utc).strftime("%Y-%m") == month
                 ),
             })
 
-    write_csv(
-        "strategy_summary_2020_2023.csv",
-        summary_rows,
-        list(summary_rows[0].keys()),
-    )
+    write_csv("strategy_summary_2020_2023.csv", summary_rows, list(summary_rows[0].keys()))
+    write_csv("strategy_annual_results_2020_2023.csv", annual_rows, list(annual_rows[0].keys()))
+    write_csv("strategy_monthly_results_2020_2023.csv", monthly_rows, list(monthly_rows[0].keys()))
+    write_csv("strategy_stage_summary_2020_2023.csv", stage_summary_rows, list(stage_summary_rows[0].keys()))
 
     if all_trade_results:
-        write_csv(
-            "strategy_trade_log_2020_2023.csv",
-            all_trade_results,
-            list(all_trade_results[0].keys()),
-        )
+        write_csv("strategy_trade_log_2020_2023.csv", all_trade_results, list(all_trade_results[0].keys()))
     if all_stage_bets:
-        write_csv(
-            "strategy_stage_log_2020_2023.csv",
-            all_stage_bets,
-            list(all_stage_bets[0].keys()),
-        )
-    if annual_rows:
-        write_csv(
-            "strategy_annual_and_stage_results_2020_2023.csv",
-            annual_rows,
-            list(annual_rows[0].keys()),
-        )
-    if monthly_rows:
-        write_csv(
-            "strategy_monthly_results_2020_2023.csv",
-            monthly_rows,
-            list(monthly_rows[0].keys()),
-        )
+        write_csv("strategy_stage_log_2020_2023.csv", all_stage_bets, list(all_stage_bets[0].keys()))
 
     report_lines.extend([
         "",
-        "## Data validation",
+        "## Data quality",
         "",
         f"- Duplicate timestamps: {duplicate_count}",
-        f"- Missing 5-minute intervals: {len(gaps)}",
-        "- Strategy simulation runs only if the combined dataset has no missing intervals.",
-        "- Annual/monthly PnL is attributed to ladder completion date.",
-        "- A no-win ladder means no stage produced an opposite-direction win; flat stages are refunded.",
-        "- For V8, failed confirmations are counted separately from completed ladder no-wins.",
-        "- Incomplete ladders at the end of the dataset are excluded from realized PnL.",
+        f"- Missing-candle gap events: {len(gaps)}",
+        f"- Missing 5-minute intervals: {total_missing_intervals}",
+        "- Streaks reset at gaps; unfinished ladders are cancelled at gaps.",
+        "- P&L from stages completed before a gap is retained.",
+        "- Annual/monthly P&L is attributed to the last candle with a realized stage outcome.",
         "",
         "## Annual results",
         "",
-        "| Strategy | Year | Completed ladders | Winning ladders | No-win ladders | Net PnL |",
-        "|---|---:|---:|---:|---:|---:|",
+        "| Strategy | Year | Ladders with realized results | Wins | No-win | Gap-cancelled | Net PnL |",
+        "|---|---:|---:|---:|---:|---:|---:|",
     ])
-
     for row in annual_rows:
-        if row["row_type"] == "annual":
-            report_lines.append(
-                f"| {row['strategy']} | {row['year']} | {row['completed_ladders']} | "
-                f"{row['winning_ladders']} | {row['no_win_ladders']} | "
-                f"${row['net_pnl_usdt']:,.2f} |"
-            )
+        report_lines.append(
+            f"| {row['strategy']} | {row['year']} | {row['ladders_with_realized_results']} | "
+            f"{row['winning_ladders']} | {row['no_win_ladders']} | {row['cancelled_by_gap']} | "
+            f"{row['net_pnl_usdt']:,.2f} |"
+        )
 
     report_text = "\n".join(report_lines) + "\n"
     print(report_text)
-
     with open("backtest_report_2020_2023.md", "w", encoding="utf-8") as handle:
         handle.write(report_text)
 
